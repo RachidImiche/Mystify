@@ -26,6 +26,7 @@ Requires:       libxcb
 Requires:       libXcursor
 Requires:       libXi
 Requires:       libXrandr
+Requires:       xdg-utils
 
 Recommends:     mesa-vulkan-drivers
 Recommends:     zenity
