@@ -1,0 +1,199 @@
+# Builds a Fedora RPM package for Mystify inside a Fedora container and publishes it as a GitHub release.
+name: Release RPM
+
+on:
+  workflow_dispatch:
+    inputs:
+      rpm_release:
+        description: RPM release number (e.g. 1)
+        required: false
+        default: '1'
+        type: string
+      fedora_version:
+        description: Fedora container version
+        required: false
+        default: '44'
+        type: string
+      publish_release:
+        description: Publish GitHub Release
+        required: false
+        default: true
+        type: boolean
+  pull_request:
+    paths:
+      - .github/workflows/release-rpm.yml
+      - packaging/linux/mystify.spec
+      - packaging/linux/mystify.desktop
+      - scripts/package-rpm.sh
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-rpm-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      rpm_release: ${{ steps.meta.outputs.rpm_release }}
+      fedora_version: ${{ steps.meta.outputs.fedora_version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        env:
+          INPUT_RPM_RELEASE: ${{ github.event.inputs.rpm_release }}
+          INPUT_FEDORA_VERSION: ${{ github.event.inputs.fedora_version }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ -z "$version" ]; then
+            echo "::error::Could not read version from Cargo.toml"
+            exit 1
+          fi
+          if [ "$(head -1 RELEASE_NOTES.md)" != "# Mystify $version" ]; then
+            echo "::error::RELEASE_NOTES.md is not about version $version"
+            exit 1
+          fi
+          rpm_release="${INPUT_RPM_RELEASE:-1}"
+          fedora_version="${INPUT_FEDORA_VERSION:-44}"
+          if ! [[ "$rpm_release" =~ ^[0-9]+$ ]]; then
+            echo "::error::rpm_release must be a positive integer (got '$rpm_release')"
+            exit 1
+          fi
+          if ! [[ "$fedora_version" =~ ^[0-9]+$ ]]; then
+            echo "::error::fedora_version must be a numeric Fedora release (got '$fedora_version')"
+            exit 1
+          fi
+          tag="v${version}-rpm.${rpm_release}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "rpm_release=$rpm_release" >> "$GITHUB_OUTPUT"
+          echo "fedora_version=$fedora_version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Check branch and release tag
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release != false
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "::error::Releases are made from main"
+            exit 1
+          fi
+          if [ -n "$(git ls-remote origin "refs/tags/$TAG")" ]; then
+            echo "::error::$TAG already exists. Increment rpm_release or Cargo.toml version."
+            exit 1
+          fi
+
+  fedora-rpm:
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare cache directories
+        run: mkdir -p "$HOME/.cargo/registry" "$HOME/.cargo/git" target
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: fedora-${{ needs.check.outputs.fedora_version }}-rpm-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            fedora-${{ needs.check.outputs.fedora_version }}-rpm-cargo-
+      - name: Build and package RPM in Fedora ${{ needs.check.outputs.fedora_version }}
+        env:
+          FEDORA_VERSION: ${{ needs.check.outputs.fedora_version }}
+          RPM_RELEASE: ${{ needs.check.outputs.rpm_release }}
+        run: |
+          docker run --rm \
+            -v "$PWD:/workspace" \
+            -v "$HOME/.cargo/registry:/root/.cargo/registry" \
+            -v "$HOME/.cargo/git:/root/.cargo/git" \
+            -w /workspace \
+            -e RPM_RELEASE="$RPM_RELEASE" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            "docker.io/library/fedora:${FEDORA_VERSION}" \
+            bash -euo pipefail -c '
+              dnf install -y --setopt=install_weak_deps=False --allowerasing \
+                rpm-build gcc pkgconf-pkg-config \
+                alsa-lib-devel pulseaudio-libs-devel openssl-devel dbus-devel \
+                libxkbcommon-devel wayland-devel libX11-devel libxcb-devel \
+                desktop-file-utils curl git findutils tar gzip
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+              export PATH="/root/.cargo/bin:$PATH"
+              rustc --version
+              cargo --version
+              git config --global --add safe.directory /workspace
+              cargo test --locked --no-fail-fast -p rust-glass -p mystify -p mystify-player -p mystify-audio -p mystify-core -p mystify-proto
+              cargo build --locked --release -p mystify
+              chmod +x scripts/package-rpm.sh
+              ./scripts/package-rpm.sh --skip-build --release "$RPM_RELEASE"
+              chown -R "$HOST_UID:$HOST_GID" /workspace/target /workspace/dist /root/.cargo/registry /root/.cargo/git
+            '
+      - name: Verify RPM installation in clean Fedora ${{ needs.check.outputs.fedora_version }}
+        env:
+          FEDORA_VERSION: ${{ needs.check.outputs.fedora_version }}
+        run: |
+          docker run --rm \
+            -v "$PWD/dist/rpm:/rpms:ro" \
+            "docker.io/library/fedora:${FEDORA_VERSION}" \
+            bash -euo pipefail -c '
+              dnf install -y /rpms/*.rpm
+              command -v Mystify
+              command -v mystify
+              rpm -qi mystify
+              rpm -ql mystify
+              test -f /usr/share/applications/mystify.desktop
+              test -f /usr/share/icons/hicolor/256x256/apps/mystify.png
+              test -f /usr/share/icons/hicolor/64x64/apps/mystify.png
+            '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fedora-rpm
+          path: dist/rpm/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release != false
+    needs: [check, fedora-rpm]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fedora-rpm
+          path: files
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          (cd files && sha256sum -c SHA256SUMS.txt)
+          rpm_name=$(basename files/*.rpm)
+          {
+            echo "## Fedora RPM Installation"
+            echo ""
+            echo "Download \`$rpm_name\` and install it with:"
+            echo ""
+            echo '```bash'
+            echo "sudo dnf install ./$rpm_name"
+            echo '```'
+            echo ""
+            echo "Verify the checksum against \`SHA256SUMS.txt\`:"
+            echo ""
+            echo '```bash'
+            echo "sha256sum -c SHA256SUMS.txt"
+            echo '```'
+            echo ""
+            echo "---"
+            echo ""
+            tail -n +2 RELEASE_NOTES.md
+          } > notes.md
+          gh release create "$TAG" files/* --target "$GITHUB_SHA" \
+            --title "Mystify $VERSION (Fedora RPM)" --notes-file notes.md
