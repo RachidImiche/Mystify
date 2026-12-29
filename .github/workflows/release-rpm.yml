@@ -121,14 +121,15 @@ jobs:
                 rpm-build gcc pkgconf-pkg-config \
                 alsa-lib-devel pulseaudio-libs-devel openssl-devel dbus-devel \
                 libxkbcommon-devel wayland-devel libX11-devel libxcb-devel \
-                desktop-file-utils fontconfig dejavu-sans-fonts \
+                desktop-file-utils fontconfig google-noto-sans-vf-fonts \
                 curl git findutils tar gzip
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
               export PATH="/root/.cargo/bin:$PATH"
               rustc --version
               cargo --version
               git config --global --add safe.directory /workspace
-              cargo test --locked --no-fail-fast -p rust-glass -p mystify -p mystify-player -p mystify-audio -p mystify-core -p mystify-proto
+              cargo test --locked --no-fail-fast -p rust-glass -p mystify-player -p mystify-audio -p mystify-core -p mystify-proto
+              cargo test --locked --no-fail-fast -p mystify -- --test-threads=1
               cargo build --locked --release -p mystify
               chmod +x scripts/package-rpm.sh
               ./scripts/package-rpm.sh --skip-build --release "$RPM_RELEASE"
